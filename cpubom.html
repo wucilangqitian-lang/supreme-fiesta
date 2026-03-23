@@ -1,0 +1,299 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>やじゅうせん.html — CPU を燃やすページ</title>
+<style>
+  html,body { height:100%; margin:0; background:#050505; color:#0ff; font-family:monospace; overflow:hidden; }
+  #ui { position:fixed; top:10px; left:10px; z-index:99999; background:rgba(0,0,0,0.6); padding:10px; border:1px solid #0ff; border-radius:6px; }
+  button { background:#0a0a0a; color:#0ff; border:1px solid #0ff; padding:8px 12px; cursor:pointer; }
+  #status { margin-top:8px; font-size:0.9rem; }
+  canvas { display:block; width:100vw; height:100vh; }
+  .trash {
+    position:fixed;
+    width:18px;
+    height:18px;
+    background:rgba(255,255,255,0.04);
+    border:1px solid rgba(0,255,255,0.12);
+    will-change: transform, opacity;
+    pointer-events:none;
+  }
+  @keyframes spinfast { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+</style>
+</head>
+<body>
+
+<div id="ui">
+  <div><strong>やじゅうせん</strong></div>
+  <div style="margin-top:6px;">
+    <button id="stopBtn">停止</button>
+    <button id="pauseBtn">一時停止/再開</button>
+  </div>
+  <div id="status">状態: 起動中</div>
+  <div style="margin-top:6px; font-size:0.85rem;">
+    ワーカー: <span id="wc">0</span> | DOM: <span id="dc">0</span>
+  </div>
+</div>
+
+<canvas id="main"></canvas>
+
+<script>
+/*
+  やじゅうせん.html
+  - ブラウザのCPUを大量に消費するためのデモページ
+  - 停止ボタンで全ての負荷を解除します
+  - 実行は自己責任
+*/
+
+const statusEl = document.getElementById('status');
+const wcEl = document.getElementById('wc');
+const dcEl = document.getElementById('dc');
+const stopBtn = document.getElementById('stopBtn');
+const pauseBtn = document.getElementById('pauseBtn');
+
+let running = true;
+let paused = false;
+
+/* ===== Canvas heavy render (メインスレッドで重い反復計算) ===== */
+const canvas = document.getElementById('main');
+const ctx = canvas.getContext('2d');
+function resize() {
+  canvas.width = innerWidth;
+  canvas.height = innerHeight;
+}
+addEventListener('resize', resize);
+resize();
+
+let rafId = null;
+function heavyCanvasFrame() {
+  if (!running || paused) { rafId = requestAnimationFrame(heavyCanvasFrame); return; }
+  const w = canvas.width, h = canvas.height;
+  // createImageData を大量に使って重くする
+  const img = ctx.createImageData(w, h);
+  const data = img.data;
+  const t = performance.now() * 0.0003;
+  // 2ピクセル刻みで非常に重い反復を行う
+  for (let y = 0; y < h; y += 2) {
+    for (let x = 0; x < w; x += 2) {
+      let zx = (x - w/2) / (w/4);
+      let zy = (y - h/2) / (h/4);
+      let i = 0;
+      // 無駄に多い反復
+      for (let iter = 0; iter < 180; iter++) {
+        const xt = Math.sin(zx*zx - zy*zy + t) + Math.cos(zy * 3.14159);
+        const yt = Math.cos(zx*zy + t) - Math.sin(zx * 1.618);
+        zx = xt; zy = yt;
+        i += Math.abs(zx) + Math.abs(zy);
+      }
+      const idx = (y * w + x) * 4;
+      const col = Math.floor((Math.sin(i + t) + 1) * 127);
+      data[idx] = col;
+      data[idx+1] = 255 - col;
+      data[idx+2] = (col * 3) % 255;
+      data[idx+3] = 255;
+    }
+  }
+  ctx.putImageData(img, 0, 0);
+
+  // メインスレッドをさらに圧迫する同期的な忙しさ
+  let s = 0;
+  for (let k = 0; k < 3_000_000; k++) s += Math.sqrt(k % 1000);
+
+  rafId = requestAnimationFrame(heavyCanvasFrame);
+}
+
+/* ===== WebWorker 群で CPU を燃やす ===== */
+const workers = [];
+let workerCount = Math.max(2, (navigator.hardwareConcurrency || 4) - 1);
+wcEl.textContent = workerCount;
+
+const workerBlob = new Blob([`
+  // 無駄に重いワーカースクリプト: 大きな素数探索 +浮動小数点演算
+  function isPrime(n) {
+    if (n < 2) return false;
+    if (n % 2 === 0) return n === 2;
+    const r = Math.floor(Math.sqrt(n));
+    for (let i = 3; i <= r; i += 2) {
+      if (n % i === 0) return false;
+    }
+    return true;
+  }
+  let alive = true;
+  onmessage = function(e) {
+    if (e.data === 'stop') { alive = false; return; }
+    if (e.data && e.data.cmd === 'start') {
+      let num = 1e8 + e.data.id * 1000;
+      while (alive) {
+        // 素数判定バッチ
+        for (let k = 0; k < 5000; k++) isPrime(num + k);
+        num += 5000;
+        // 無駄に浮動小数点演算
+        let acc = 0.0;
+        for (let j = 0; j < 20000; j++) acc += Math.sin(j) * Math.cos(j);
+        if (num % 100000 === 0) postMessage({id:e.data.id, progress:num});
+      }
+      postMessage({id:e.data.id, stopped:true});
+      close();
+    }
+  };
+`], { type: 'application/javascript' });
+
+const workerURL = URL.createObjectURL(workerBlob);
+
+function startWorkers(n) {
+  stopWorkers();
+  for (let i = 0; i < n; i++) {
+    const w = new Worker(workerURL);
+    w.onmessage = (m) => {
+      if (m.data && m.data.progress) {
+        statusEl.textContent = '状態: ワーカー ' + m.data.id + ' 進捗 ' + m.data.progress;
+      }
+    };
+    w.postMessage({cmd:'start', id:i});
+    workers.push(w);
+  }
+  wcEl.textContent = workers.length;
+}
+
+function stopWorkers() {
+  workers.forEach(w => {
+    try { w.postMessage('stop'); } catch(e) {}
+    try { w.terminate(); } catch(e) {}
+  });
+  workers.length = 0;
+  wcEl.textContent = 0;
+}
+
+/* ===== DOM スラッシング: 大量要素を生成してアニメーションさせる ===== */
+let trashEls = [];
+function spawnTrash(count) {
+  clearTrash();
+  for (let i = 0; i < count; i++) {
+    const el = document.createElement('div');
+    el.className = 'trash';
+    el.style.left = (Math.random()*100) + 'vw';
+    el.style.top = (Math.random()*100) + 'vh';
+    el.style.opacity = (0.1 + Math.random()*0.9);
+    el.style.transform = 'scale(' + (0.3 + Math.random()*1.8) + ')';
+    // 無駄に CSS アニメーションを付与（GPUもCPUも使わせる）
+    el.style.animation = `drift${i} ${3 + Math.random()*12}s linear infinite`;
+    // 動的に keyframes を追加してブラウザのスタイル計算を増やす
+    const key = `@keyframes drift${i} { 
+      0% { transform: translateY(120vh) rotate(0deg); opacity:0; } 
+      10% { opacity:0.6; } 
+      50% { transform: translateY(40vh) rotate(180deg) scale(1.2); } 
+      100% { transform: translateY(-20vh) rotate(360deg); opacity:0; } 
+    }`;
+    const style = document.createElement('style');
+    style.textContent = key;
+    document.head.appendChild(style);
+    document.body.appendChild(el);
+    trashEls.push(el);
+  }
+  dcEl.textContent = trashEls.length;
+}
+
+function clearTrash() {
+  trashEls.forEach(e => e.remove());
+  trashEls = [];
+  // remove dynamically added keyframes (cheap approach: remove last N style tags)
+  // (for demo simplicity we won't track each style node)
+  dcEl.textContent = 0;
+}
+
+/* ===== 強制的な同期ブロッキングループ（メインスレッドを固める） ===== */
+let syncHandles = [];
+function startSyncBlocks() {
+  // 2つの並列ブロックを走らせる（setTimeout で再帰的に呼ぶ）
+  function syncBlock() {
+    if (!running || paused) {
+      if (running) setTimeout(syncBlock, 100);
+      return;
+    }
+    // ブロッキングな重いループ（Date を使って時間で制御）
+    const end = Date.now() + 600; // 600ms ブロック
+    let acc = 0;
+    while (Date.now() < end) {
+      for (let i = 0; i < 20000; i++) acc += Math.sqrt(i % 1000);
+    }
+    // 少し待って再実行
+    setTimeout(syncBlock, 20);
+  }
+  for (let i = 0; i < 2; i++) {
+    const h = setTimeout(syncBlock, 10 + i*5);
+    syncHandles.push(h);
+  }
+}
+
+function stopSyncBlocks() {
+  syncHandles.forEach(h => clearTimeout(h));
+  syncHandles = [];
+}
+
+/* ===== UI コントロール ===== */
+stopBtn.addEventListener('click', () => {
+  running = false;
+  paused = false;
+  stopAll();
+  statusEl.textContent = '状態: 停止済み';
+});
+
+pauseBtn.addEventListener('click', () => {
+  paused = !paused;
+  statusEl.textContent = paused ? '状態: 一時停止中' : '状態: 実行中';
+});
+
+/* ===== 起動 / 停止 ===== */
+function startAll() {
+  running = true;
+  paused = false;
+  statusEl.textContent = '状態: 実行中';
+  // canvas heavy loop
+  if (!rafId) heavyCanvasFrame();
+  // workers
+  startWorkers(workerCount);
+  // DOM trash
+  spawnTrash(400); // 要素数を増やすとレンダリング負荷が上がる
+  // sync blocks
+  startSyncBlocks();
+  // さらに短周期で DOM を更新してレイアウト計算を誘発
+  layoutHammer = setInterval(() => {
+    if (!running || paused) return;
+    // 毎回ランダムに要素の位置やサイズを変えてレイアウトを発生させる
+    trashEls.forEach((el, i) => {
+      if (i % 7 === 0) el.style.left = (Math.random()*100) + 'vw';
+      if (i % 11 === 0) el.style.top = (Math.random()*100) + 'vh';
+      if (i % 13 === 0) el.style.transform = 'scale(' + (0.3 + Math.random()*1.8) + ')';
+    });
+  }, 80);
+}
+
+function stopAll() {
+  // cancel animation frame
+  if (rafId) { cancelAnimationFrame(rafId); rafId = null; }
+  // stop workers
+  stopWorkers();
+  // clear DOM
+  clearTrash();
+  // stop sync blocks
+  stopSyncBlocks();
+  // clear layout hammer
+  if (typeof layoutHammer !== 'undefined') { clearInterval(layoutHammer); layoutHammer = null; }
+  // clear canvas
+  ctx.clearRect(0,0,canvas.width,canvas.height);
+  statusEl.textContent = '状態: 停止済み';
+}
+
+/* 自動開始 */
+startAll();
+
+/* ページ離脱時に確実に停止 */
+addEventListener('beforeunload', () => {
+  running = false;
+  stopAll();
+});
+</script>
+
+</body>
+</html>
